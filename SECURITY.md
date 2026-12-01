@@ -23,7 +23,7 @@ Do **not** open public issues for security vulnerabilities.
 
 ### Fuzz testing
 
-The core fuzz targets are listed below; `fuzz/Cargo.toml` registers all twenty-two:
+The core fuzz targets are listed below; `fuzz/Cargo.toml` registers all twenty-nine:
 
 | Target | Coverage |
 |--------|----------|

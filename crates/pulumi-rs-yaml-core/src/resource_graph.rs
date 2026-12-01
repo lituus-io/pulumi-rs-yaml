@@ -1257,12 +1257,19 @@ fn emit_typed_edges<'src>(scope: &Scope<'src, '_>, edges: &mut EdgeMap<'src>) {
     let ids = edges.intern_scope(scope);
 
     // Default-provider donors (mirrors eval::graph's implicit edges).
-    let default_providers: Vec<usize> = scope
+    // Each with the package it provides for: a resource takes the default
+    // provider of its own package only.
+    let default_providers: Vec<(&str, usize)> = scope
         .infos
         .iter()
         .enumerate()
         .filter(|(_, i)| i.entry.resource.default_provider == Some(true))
-        .map(|(i, _)| i)
+        .filter_map(|(i, info)| {
+            Some((
+                crate::eval::graph::default_provider_package(&info.entry.resource.type_)?,
+                i,
+            ))
+        })
         .collect();
 
     for (idx, info) in scope.infos.iter().enumerate() {
@@ -1389,9 +1396,10 @@ fn emit_typed_edges<'src>(scope: &Scope<'src, '_>, edges: &mut EdgeMap<'src>) {
         }
 
         // Implicit default-provider edges (parity with eval::graph).
-        if opts.provider.is_none() && info.entry.resource.default_provider != Some(true) {
-            for &p in &default_providers {
-                if p != idx {
+        if opts.provider.is_none() && !default_providers.is_empty() {
+            let package = crate::eval::graph::package_of(&info.entry.resource.type_);
+            for &(provider_package, p) in &default_providers {
+                if provider_package == package {
                     edges.add_interned(source, ids[p], EdgeKind::Provider, None);
                 }
             }
@@ -1666,14 +1674,35 @@ mod tests {
     }
 
     #[test]
+    fn two_default_providers_do_not_point_at_each_other() {
+        let yaml = concat!(
+            "name: proj\nruntime: yaml\nresources:\n",
+            "  gcpProv:\n    type: pulumi:providers:gcp\n    defaultProvider: true\n",
+            "  awsProv:\n    type: pulumi:providers:aws\n    defaultProvider: true\n",
+            "  a:\n    type: gcp:mod:A\n",
+            "  b:\n    type: aws:mod:B\n",
+        );
+        let (graph, _) = export(yaml);
+        assert!(edges_between(&graph, "gcpProv", "awsProv").is_empty());
+        assert!(edges_between(&graph, "awsProv", "gcpProv").is_empty());
+        assert_eq!(edges_between(&graph, "a", "gcpProv").len(), 1);
+        assert!(edges_between(&graph, "a", "awsProv").is_empty());
+        assert_eq!(edges_between(&graph, "b", "awsProv").len(), 1);
+        assert!(edges_between(&graph, "b", "gcpProv").is_empty());
+    }
+
+    #[test]
     fn implicit_default_provider_edge_has_empty_path() {
         let yaml = concat!(
             "name: proj\nruntime: yaml\nresources:\n",
             "  prov:\n    type: pulumi:providers:gcp\n    defaultProvider: true\n",
-            "  a:\n    type: test:mod:A\n",
-            "  b:\n    type: test:mod:B\n    options:\n      provider: ${prov}\n",
+            "  a:\n    type: gcp:mod:A\n",
+            "  b:\n    type: gcp:mod:B\n    options:\n      provider: ${prov}\n",
+            "  other:\n    type: aws:mod:C\n",
         );
         let (graph, _) = export(yaml);
+        // A default provider is the default for its own package only.
+        assert!(edges_between(&graph, "other", "prov").is_empty());
         let implicit = edges_between(&graph, "a", "prov");
         assert_eq!(implicit.len(), 1);
         assert_eq!(implicit[0].relationship, EdgeKind::Provider);

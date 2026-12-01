@@ -400,13 +400,14 @@ impl<C: ResourceCallback> Evaluator<'_, C> {
         // torn down for every level; a level of `k` nodes still never runs on
         // more than `k` threads, because it has only `k` tasks.
         let widest = levels.iter().map(Vec::len).max().unwrap_or(0);
+        // A pool that cannot be built (the process is out of threads) is
+        // not a reason to stop: the levels are evaluated on this thread, as
+        // they are with `parallel: 1`, and the answer is the same.
         let pool = if self.parallel > 1 && widest > 1 {
-            Some(
-                rayon::ThreadPoolBuilder::new()
-                    .num_threads((self.parallel as usize).min(widest))
-                    .build()
-                    .expect("failed to build rayon thread pool"),
-            )
+            rayon::ThreadPoolBuilder::new()
+                .num_threads((self.parallel as usize).min(widest))
+                .build()
+                .ok()
         } else {
             None
         };
@@ -1607,8 +1608,10 @@ impl<C: ResourceCallback> Evaluator<'_, C> {
                 match effective {
                     Value::String(s) => result.push_str(s.as_ref()),
                     Value::Number(n) => {
-                        // Format integers without decimal point
-                        if n.fract() == 0.0 {
+                        // Format integers without decimal point. Only a
+                        // number an i64 can hold goes through one: the
+                        // cast saturates, and 1e30 read as i64::MAX.
+                        if n.fract() == 0.0 && n.abs() < 9.2e18 {
                             write!(result, "{}", *n as i64).ok();
                         } else {
                             write!(result, "{}", n).ok();

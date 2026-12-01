@@ -11,6 +11,7 @@
 //! - OOM in fn::randomString with huge length
 //! - Panics in fn::split, fn::join, fn::toJSON, fn::toBase64
 //! - Secret value handling (fn::secret wrapping)
+//! - Secret taint: whatever a builtin computes from a secret is a secret
 
 #![no_main]
 use arbitrary::Arbitrary;
@@ -87,7 +88,7 @@ fuzz_target!(|input: FuzzInput| {
 
     // fn::join — must never panic
     {
-        let sep = Value::String(Cow::Owned(input.separator));
+        let sep = Value::String(Cow::Owned(input.separator.clone()));
         let mut diags = Diagnostics::new();
         let _ = builtins::eval_join(&sep, &value, &mut diags);
     }
@@ -112,6 +113,52 @@ fuzz_target!(|input: FuzzInput| {
     {
         let mut diags = Diagnostics::new();
         let _ = builtins::eval_from_base64(&value, &mut diags);
+    }
+
+    // A secret stays a secret through what is computed from it. `fn::toJSON`
+    // once wrote a secret's plain value into a plain string, and the string
+    // builtins refused a secret as "not a string".
+    {
+        let whole = builtins::eval_secret(value.clone());
+        // The secret one level down: the first element of a list.
+        let inside = match &value {
+            Value::List(items) if !items.is_empty() => {
+                let mut items = items.clone();
+                items[0] = builtins::eval_secret(items[0].clone());
+                Value::List(items)
+            }
+            _ => whole.clone(),
+        };
+        let sep = Value::String(Cow::Owned(input.separator.clone()));
+        let mut diags = Diagnostics::new();
+        let computed = [
+            builtins::eval_to_json(&whole, &mut diags),
+            builtins::eval_to_json(&inside, &mut diags),
+            builtins::eval_join(&sep, &inside, &mut diags),
+            builtins::eval_join(&builtins::eval_secret(sep.clone()), &value, &mut diags),
+            builtins::eval_split(&sep, &whole, &mut diags),
+            builtins::eval_select(&index, &whole, &mut diags),
+            builtins::eval_select(&builtins::eval_secret(index.clone()), &value, &mut diags),
+            builtins::eval_to_base64(&whole, &mut diags),
+            builtins::eval_from_base64(&whole, &mut diags),
+        ];
+        for (i, result) in computed.iter().enumerate() {
+            if let Some(result) = result {
+                assert!(
+                    matches!(result, Value::Secret(inner) if !inner.is_secret()),
+                    "builtin {i} lost a secret, or wrapped one twice: {result:?}"
+                );
+            }
+        }
+        // And the plain value computes what it always did: the secret
+        // answer is the plain answer, wrapped.
+        let mut plain_diags = Diagnostics::new();
+        let plain = builtins::eval_to_json(&value, &mut plain_diags);
+        assert_eq!(
+            computed[0].as_ref().map(|v| v.unwrap_secret().clone()),
+            plain,
+            "fn::toJSON of a secret is the JSON of its value"
+        );
     }
 
     // v0.4.0: math builtins — must never panic

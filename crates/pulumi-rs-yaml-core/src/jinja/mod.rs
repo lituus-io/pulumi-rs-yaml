@@ -2414,9 +2414,16 @@ fn register_template_loader(
 
 fn register_custom_filters(env: &mut minijinja::Environment<'_>) {
     compat::builtins(env);
-    env.add_filter("to_json", |v: minijinja::Value| -> String {
-        yaml_safe_json(serde_json::to_string(&v).unwrap_or_default())
-    });
+    // A value that cannot be serialised is an error, as it is for `tojson`:
+    // an empty string in its place is a broken template that renders green.
+    env.add_filter(
+        "to_json",
+        |v: minijinja::Value| -> Result<String, minijinja::Error> {
+            serde_json::to_string(&v)
+                .map(yaml_safe_json)
+                .map_err(|e| json_error(&e))
+        },
+    );
 
     // Jinja2 spells this `tojson` (no underscore); `to_json` above is the
     // Ansible/Salt spelling. Templates ported from Jinja2 — which is all of
@@ -2425,9 +2432,17 @@ fn register_custom_filters(env: &mut minijinja::Environment<'_>) {
     // broken. Same class as the `indent` kwargs gap fixed in 0.5.19: the
     // semantics were already here, under a name real templates never use.
 
-    env.add_filter("to_yaml", |v: minijinja::Value| -> String {
-        serde_yaml::to_string(&v).unwrap_or_default()
-    });
+    env.add_filter(
+        "to_yaml",
+        |v: minijinja::Value| -> Result<String, minijinja::Error> {
+            serde_yaml::to_string(&v).map_err(|e| {
+                minijinja::Error::new(
+                    minijinja::ErrorKind::InvalidOperation,
+                    format!("to_yaml could not serialise value: {e}"),
+                )
+            })
+        },
+    );
     env.add_filter("base64_encode", |s: String| -> String {
         use base64::Engine;
         base64::engine::general_purpose::STANDARD.encode(s.as_bytes())

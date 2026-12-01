@@ -14,6 +14,70 @@
 # Restricted format: `[[entry]]` tables, string / boolean values, string arrays.
 
 # ---------------------------------------------------------------------------
+# 0.5.47
+# ---------------------------------------------------------------------------
+
+[[entry]]
+version = "0.5.47"
+heading = "A tag ends where the lexer ends it"
+tests = [
+    "crates/pulumi-rs-yaml-core/src/jinja/prepass.rs::the_scan_ends_a_tag_where_the_lexer_does",
+    "crates/pulumi-rs-yaml-core/src/jinja/prepass.rs::the_scan_finds_arithmetic_only_in_tags",
+    "crates/pulumi-rs-yaml-core/tests/security_tests.rs::a_stepped_slice_far_from_its_bracket_is_still_rewritten",
+    "crates/pulumi-rs-yaml-core/tests/security_tests.rs::a_delimiter_in_a_string_does_not_hide_a_multiplication",
+    "crates/pulumi-rs-yaml-core/tests/security_tests.rs::a_delimiter_in_a_string_does_not_hide_a_division",
+]
+
+[[entry]]
+version = "0.5.47"
+heading = "A secret stays a secret through what is computed from it"
+tests = [
+    "crates/pulumi-rs-yaml-core/tests/integration.rs::test_values_computed_from_a_secret_are_secret",
+    "crates/pulumi-rs-yaml-core/tests/integration.rs::test_a_secret_is_not_quoted_by_a_decode_error",
+]
+
+[[entry]]
+version = "0.5.47"
+heading = "A default provider serves its own package"
+tests = [
+    "crates/pulumi-rs-yaml-core/src/eval/graph.rs::two_default_providers_are_not_a_cycle",
+    "crates/pulumi-rs-yaml-core/src/resource_graph.rs::two_default_providers_do_not_point_at_each_other",
+    "crates/pulumi-rs-yaml-core/tests/integration.rs::test_two_default_providers_each_serve_their_own_package",
+]
+
+[[entry]]
+version = "0.5.47"
+heading = "`BEGIN` and `END` are words"
+tests = [
+    "crates/pulumi-rs-yaml-core/src/sql_lineage/sql.rs::begin_and_end_are_words_not_letters",
+]
+
+[[entry]]
+version = "0.5.47"
+heading = "A component is constructed as the engine asks"
+tests = [
+    "crates/pulumi-rs-yaml-language/src/component_provider.rs::construct_runs_with_what_the_request_says",
+    "crates/pulumi-rs-yaml-language/src/component_provider.rs::construct_falls_back_to_what_the_provider_was_started_with",
+]
+
+[[entry]]
+version = "0.5.47"
+heading = "An interrupted `exec` puts the author's files back"
+tests = [
+    "crates/pulumi-rs-yaml-language/tests/exec_signal_tests.rs::a_terminated_exec_puts_the_authors_files_back",
+    "crates/pulumi-rs-yaml-language/tests/exec_signal_tests.rs::a_hung_up_exec_puts_the_authors_files_back",
+    "crates/pulumi-rs-yaml-language/tests/exec_signal_tests.rs::an_interrupted_exec_puts_the_authors_files_back",
+]
+
+[[entry]]
+version = "0.5.47"
+heading = "Smaller corrections"
+tests = [
+    "crates/pulumi-rs-yaml-core/tests/jinja_tests.rs::test_jinja_to_json_refuses_what_it_cannot_serialise",
+    "crates/pulumi-rs-yaml-core/tests/integration.rs::test_interpolation_with_numbers_an_i64_cannot_hold",
+]
+
+# ---------------------------------------------------------------------------
 # 0.5.46
 # ---------------------------------------------------------------------------
 

@@ -16,6 +16,7 @@ use pulumi_rs_yaml_core::ast::template::TemplateDecl;
 use pulumi_rs_yaml_core::eval::callback::ResourceCallback;
 use pulumi_rs_yaml_core::eval::evaluator::Evaluator;
 use pulumi_rs_yaml_core::eval::protobuf::protobuf_to_value;
+use pulumi_rs_yaml_core::eval::resource::ResolvedResourceOptions;
 use pulumi_rs_yaml_core::eval::value::Value;
 use pulumi_rs_yaml_proto::pulumirpc;
 
@@ -37,6 +38,39 @@ pub struct ComponentProvider {
     pub stack: String,
     /// Whether we're in preview mode.
     pub dry_run: bool,
+}
+
+/// What one `Construct` call runs with.
+#[derive(Debug, PartialEq, Eq)]
+struct ConstructSettings {
+    monitor_address: String,
+    project: String,
+    stack: String,
+    dry_run: bool,
+}
+
+impl ComponentProvider {
+    /// The engine says, on every `Construct`, which monitor to register
+    /// with, which project and stack this is, and whether it is a preview.
+    /// The request is believed over what the provider was started with,
+    /// which is the fallback for a field the engine left empty. A preview
+    /// evaluated as an update is how a component's inner resources come to
+    /// act on values that are not known yet.
+    fn construct_settings(&self, req: &pulumirpc::ConstructRequest) -> ConstructSettings {
+        let pick = |from_request: &str, fallback: &str| {
+            if from_request.is_empty() {
+                fallback.to_string()
+            } else {
+                from_request.to_string()
+            }
+        };
+        ConstructSettings {
+            monitor_address: pick(&req.monitor_endpoint, &self.monitor_address),
+            project: pick(&req.project, &self.project),
+            stack: pick(&req.stack, &self.stack),
+            dry_run: req.dry_run || self.dry_run,
+        }
+    }
 }
 
 #[tonic::async_trait]
@@ -106,7 +140,8 @@ impl pulumirpc::resource_provider_server::ResourceProvider for ComponentProvider
             })?;
 
         // Connect gRPC clients for inner resource registration
-        let callback = GrpcCallback::connect(&self.monitor_address, &self.engine_address)
+        let settings = self.construct_settings(&req);
+        let callback = GrpcCallback::connect(&settings.monitor_address, &self.engine_address)
             .await
             .map_err(|e| Status::internal(format!("failed to connect: {}", e)))?;
 
@@ -118,7 +153,11 @@ impl pulumirpc::resource_provider_server::ResourceProvider for ComponentProvider
                 false,
                 false,
                 HashMap::new(),
-                Default::default(),
+                ResolvedResourceOptions {
+                    // The component sits under the parent the engine names.
+                    parent_urn: (!req.parent.is_empty()).then(|| req.parent.clone()),
+                    ..Default::default()
+                },
             )
             .map_err(|e| Status::internal(format!("failed to register component: {}", e)))?;
 
@@ -144,13 +183,13 @@ impl pulumirpc::resource_provider_server::ResourceProvider for ComponentProvider
 
         // Create evaluator for the component body
         let mut eval = Evaluator::with_callback(
-            self.project.clone(),
-            self.stack.clone(),
+            settings.project,
+            settings.stack,
             std::env::current_dir()
                 .unwrap_or_default()
                 .to_string_lossy()
                 .to_string(),
-            self.dry_run,
+            settings.dry_run,
             callback,
         );
 
@@ -341,4 +380,62 @@ fn convert_construct_inputs(req: &pulumirpc::ConstructRequest) -> HashMap<String
         }
     }
     config
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn provider() -> ComponentProvider {
+        let template: &'static TemplateDecl<'static> = Box::leak(Box::new(
+            pulumi_rs_yaml_core::ast::parse::parse_template("name: t\nruntime: yaml\n", None).0,
+        ));
+        ComponentProvider {
+            engine_address: "127.0.0.1:1".to_string(),
+            monitor_address: "127.0.0.1:2".to_string(),
+            template,
+            schema_json: String::new(),
+            project: String::new(),
+            stack: String::new(),
+            dry_run: false,
+        }
+    }
+
+    /// A preview was evaluated as an update: the provider ran every
+    /// `Construct` with the `dry_run: false` it was started with.
+    #[test]
+    fn construct_runs_with_what_the_request_says() {
+        let req = pulumirpc::ConstructRequest {
+            project: "proj".to_string(),
+            stack: "dev".to_string(),
+            dry_run: true,
+            monitor_endpoint: "127.0.0.1:3".to_string(),
+            ..Default::default()
+        };
+        assert_eq!(
+            provider().construct_settings(&req),
+            ConstructSettings {
+                monitor_address: "127.0.0.1:3".to_string(),
+                project: "proj".to_string(),
+                stack: "dev".to_string(),
+                dry_run: true,
+            }
+        );
+    }
+
+    #[test]
+    fn construct_falls_back_to_what_the_provider_was_started_with() {
+        let mut provider = provider();
+        provider.project = "started".to_string();
+        let settings = provider.construct_settings(&pulumirpc::ConstructRequest::default());
+        assert_eq!(
+            settings,
+            ConstructSettings {
+                monitor_address: "127.0.0.1:2".to_string(),
+                project: "started".to_string(),
+                stack: String::new(),
+                dry_run: false,
+            }
+        );
+    }
 }

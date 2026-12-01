@@ -3761,6 +3761,66 @@ mod jinja_limits_security {
         assert!(msg.contains("100000 instructions"), "{msg}");
     }
 
+    // The rewrites that keep a stepped slice and a multiplication away from
+    // the engine's own operators are switched on by a scan of the source.
+    // Through 0.5.46 the scan could be talked out of seeing either: it
+    // looked 512 bytes past a `[`, and it ended a tag at the first `}}`
+    // even inside a string literal.
+
+    #[test]
+    fn a_stepped_slice_far_from_its_bracket_is_still_rewritten() {
+        // Unrewritten, the engine indexes the first character of an empty
+        // string: a panic, and with `panic = "abort"` the end of the host.
+        for pad in [0, 511, 512, 513, 4096, 100_000] {
+            let source = format!("v: \"{{{{ ''[{}::-1] }}}}\"\n", " ".repeat(pad));
+            let out = render_in(std::path::Path::new("."), &source, JinjaLimits::default());
+            assert_eq!(out.as_deref(), Ok("v: \"\""), "{pad} spaces");
+        }
+        let out = render_in(
+            std::path::Path::new("."),
+            "v: {{ 'abc'[{']': 0}[']']::-1] }}{{ '}}'[::-1] }}\n",
+            JinjaLimits::default(),
+        );
+        assert_eq!(out.as_deref(), Ok("v: a}}"));
+    }
+
+    #[test]
+    fn a_delimiter_in_a_string_does_not_hide_a_multiplication() {
+        // Unrewritten, the engine repeats the list lazily and the output
+        // formatter walks it inside one instruction, where fuel cannot see.
+        for source in [
+            "v: {{ '}}' ~ (['a'] * 9223372036854775807) }}\n",
+            "v: {{ \"}}\" ~ (['a'] * 9223372036854775807) }}\n",
+            "{% set v = '%}' ~ (['a'] * 9223372036854775807) %}{{ v }}\n",
+            "v: {{ {'}}': 1}['}}'] ~ (['a'] * 9223372036854775807) }}\n",
+        ] {
+            let start = Instant::now();
+            let got = render_in(std::path::Path::new("."), source, JinjaLimits::default());
+            assert!(start.elapsed() < PROMPT, "{source}");
+            let (kind, _, message) = got.expect_err(source);
+            assert_eq!(kind, RenderErrorKind::RangeTooLarge, "{source}: {message}");
+        }
+    }
+
+    #[test]
+    fn a_delimiter_in_a_string_does_not_hide_a_division() {
+        // Python's division: by zero is an error, never `inf`, and a
+        // floor division rounds down, wherever a `}}` stands before it.
+        let (_, _, message) = render_in(
+            std::path::Path::new("."),
+            "v: {{ '}}' ~ (1 / 0) }}\n",
+            JinjaLimits::default(),
+        )
+        .expect_err("division by zero");
+        assert!(message.contains("division by zero"), "{message}");
+        let out = render_in(
+            std::path::Path::new("."),
+            "v: {{ '}}' ~ (-7 // 2) ~ (-7 % 3) }}\n",
+            JinjaLimits::default(),
+        );
+        assert_eq!(out.as_deref(), Ok("v: }}-42"));
+    }
+
     #[test]
     fn a_namespace_loop_doubling_a_string_is_stopped() {
         // Geometric growth through a namespace, one statement per step: the

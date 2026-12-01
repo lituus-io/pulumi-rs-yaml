@@ -685,7 +685,12 @@ fn strip_begin_end_span(script: &str) -> Range<usize> {
     let trimmed = script.trim();
     let whole = lead..lead + trimmed.len();
     let bytes = trimmed.as_bytes();
-    if bytes.len() < 5 || !bytes[..5].eq_ignore_ascii_case(b"begin") {
+    // `begin` as a word of its own: a script that opens with `beginning_x`
+    // or `begin_load()` is not wrapped.
+    if bytes.len() < 5
+        || !bytes[..5].eq_ignore_ascii_case(b"begin")
+        || trimmed[5..].chars().next().is_some_and(is_word_char)
+    {
         return whole;
     }
     // `begin` is ASCII, so byte 5 is a boundary.
@@ -695,6 +700,12 @@ fn strip_begin_end_span(script: &str) -> Range<usize> {
     let Some(pos) = rfind_ascii_ci(inner.as_bytes(), b"end") else {
         return whole;
     };
+    // `end` as a word of its own. The last three letters of a name are not
+    // the wrapper's `END`: `... FROM ds.weekend;` kept as `... FROM ds.week`
+    // named a table that is not in the script.
+    if inner[..pos].chars().next_back().is_some_and(is_word_char) {
+        return whole;
+    }
     // `end` is ASCII, so `pos` and `pos + 3` are boundaries.
     let after = inner[pos + 3..].trim();
     if after.is_empty() || after == ";" {
@@ -703,6 +714,12 @@ fn strip_begin_end_span(script: &str) -> Range<usize> {
     } else {
         whole
     }
+}
+
+/// Whether `c` continues an SQL name: a letter, a digit, `_`, `$`, a
+/// qualifying `.`, or a quoting backtick or `"`.
+fn is_word_char(c: char) -> bool {
+    c.is_alphanumeric() || matches!(c, '_' | '$' | '.' | '`' | '"')
 }
 
 /// Last occurrence of an ASCII `needle` in `hay`, compared ASCII
@@ -1260,6 +1277,36 @@ mod tests {
         assert!(stmts[1].contains("DELETE"));
     }
 
+    /// `END` closed the wrapper wherever its three letters stood last, so
+    /// a script ending in a name such as `weekend` lost that name's tail.
+    #[test]
+    fn begin_and_end_are_words_not_letters() {
+        let whole = |script: &str| {
+            assert_eq!(strip_begin_end_span(script), 0..script.len(), "{script:?}");
+        };
+        whole("BEGIN TRANSACTION; DELETE FROM ds.t; SELECT * FROM ds.weekend;");
+        whole("BEGIN TRANSACTION; SELECT * FROM ds.weekend");
+        whole("BEGIN TRANSACTION; SELECT * FROM `p.ds.backend`;");
+        whole("BEGIN TRANSACTION; SELECT 1 AS x_end;");
+        whole("begin_load(); SELECT 1; END;");
+        whole("BEGINNING; SELECT 1; END;");
+        assert_eq!(
+            split_statements("BEGIN TRANSACTION; SELECT * FROM ds.weekend;"),
+            ["BEGIN TRANSACTION", "SELECT * FROM ds.weekend"]
+        );
+        // The wrapper itself is found as before, whatever stands around it.
+        let inner = |script: &'static str| &script[strip_begin_end_span(script)];
+        assert_eq!(inner("BEGIN SELECT 1; END;"), "SELECT 1; ");
+        assert_eq!(inner("begin select 1;end"), "select 1;");
+        assert_eq!(inner("BEGIN\nSELECT 1;\nEND ;"), "SELECT 1;\n");
+        assert_eq!(inner("BEGIN (SELECT 1)END"), "(SELECT 1)");
+        assert_eq!(
+            inner("begin\u{3000}select 1;\u{3000}end"),
+            "select 1;\u{3000}"
+        );
+        assert_eq!(inner("BEGIN END;"), "");
+    }
+
     #[test]
     fn heuristic_refs_skip_comments_and_strings() {
         let refs = heuristic_table_refs(
@@ -1288,16 +1335,21 @@ mod tests {
 
     /// The splitter as it shipped through 0.5.33, kept as an oracle. It is
     /// only fed inputs it could not panic on (ASCII), where the new splitter
-    /// must agree with it exactly.
+    /// must agree with it exactly. One rule was added to it in 0.5.47, the
+    /// same one the splitter took: `BEGIN` and `END` are words.
     fn split_statements_oracle(script: &str) -> Vec<&str> {
         fn strip(script: &str) -> &str {
             let trimmed = script.trim();
-            if trimmed.len() >= 5 && trimmed[..5].eq_ignore_ascii_case("begin") {
+            if trimmed.len() >= 5
+                && trimmed[..5].eq_ignore_ascii_case("begin")
+                && !trimmed[5..].chars().next().is_some_and(is_word_char)
+            {
                 let inner = trimmed[5..].trim_start();
                 let lower = inner.to_lowercase();
                 if let Some(pos) = lower.rfind("end") {
                     let after = inner[pos + 3..].trim();
-                    if after.is_empty() || after == ";" {
+                    let word = !inner[..pos].chars().next_back().is_some_and(is_word_char);
+                    if word && (after.is_empty() || after == ";") {
                         return &inner[..pos];
                     }
                 }

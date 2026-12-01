@@ -98,9 +98,45 @@ pub fn has_unknown(val: &Value<'_>) -> bool {
     }
 }
 
+/// Returns true if a value is, or holds anywhere inside it, a secret.
+pub fn has_secret(val: &Value<'_>) -> bool {
+    match val {
+        Value::Secret(_) => true,
+        Value::List(items) => items.iter().any(has_secret),
+        Value::Object(entries) => entries.iter().any(|(_, v)| has_secret(v)),
+        _ => false,
+    }
+}
+
+/// A copy of `val` with every secret wrapper removed, at any depth. Only
+/// for computing a result that is wrapped again: see [`secret_of`].
+fn reveal<'src>(val: &Value<'src>) -> Value<'src> {
+    match val {
+        Value::Secret(inner) => reveal(inner),
+        Value::List(items) => Value::List(items.iter().map(reveal).collect()),
+        Value::Object(entries) => Value::Object(
+            entries
+                .iter()
+                .map(|(k, v)| (k.clone(), reveal(v)))
+                .collect(),
+        ),
+        other => other.clone(),
+    }
+}
+
+/// `val` as a secret, wrapped once: a secret stays the secret it is.
+fn secret_of(val: Value<'_>) -> Value<'_> {
+    match val {
+        Value::Secret(_) => val,
+        other => Value::Secret(Box::new(other)),
+    }
+}
+
 /// Evaluates `fn::join` - joins a list of strings with a delimiter.
 ///
 /// Arguments: [delimiter, list_of_strings]
+///
+/// A secret delimiter, list or element makes the joined string a secret.
 pub fn eval_join<'src>(
     delimiter: &Value<'src>,
     values: &Value<'src>,
@@ -108,6 +144,9 @@ pub fn eval_join<'src>(
 ) -> Option<Value<'src>> {
     if has_unknown(delimiter) || has_unknown(values) {
         return Some(Value::Unknown);
+    }
+    if has_secret(delimiter) || has_secret(values) {
+        return eval_join(&reveal(delimiter), &reveal(values), diags).map(secret_of);
     }
     let delim = match delimiter {
         Value::String(s) => s.as_ref(),
@@ -162,6 +201,8 @@ pub fn eval_join<'src>(
 /// Evaluates `fn::split` - splits a string by a delimiter.
 ///
 /// Arguments: [delimiter, source]
+///
+/// A secret delimiter or source makes the list of parts a secret.
 pub fn eval_split<'src>(
     delimiter: &Value<'src>,
     source: &Value<'src>,
@@ -169,6 +210,9 @@ pub fn eval_split<'src>(
 ) -> Option<Value<'src>> {
     if has_unknown(delimiter) || has_unknown(source) {
         return Some(Value::Unknown);
+    }
+    if has_secret(delimiter) || has_secret(source) {
+        return eval_split(&reveal(delimiter), &reveal(source), diags).map(secret_of);
     }
     let delim = match delimiter {
         Value::String(s) => s.as_ref(),
@@ -212,6 +256,11 @@ pub fn eval_select<'src>(
 ) -> Option<Value<'src>> {
     if has_unknown(index) || has_unknown(values) {
         return Some(Value::Unknown);
+    }
+    // A secret index or a secret list makes the selection a secret; an
+    // element that is itself a secret is returned as it is, below.
+    if let (Value::Secret(_), _) | (_, Value::Secret(_)) = (index, values) {
+        return eval_select(index.unwrap_secret(), values.unwrap_secret(), diags).map(secret_of);
     }
     let idx = match index {
         Value::Number(n) => checked_f64_to_usize(*n, diags, "fn::select index")?,
@@ -261,8 +310,12 @@ pub fn eval_to_json<'src>(value: &Value<'src>, diags: &mut Diagnostics) -> Optio
     if has_unknown(value) {
         return Some(Value::Unknown);
     }
+    // `to_json` writes a secret's plain value, so the text is as secret as
+    // anything that went into it.
+    let secret = has_secret(value);
     let json = value.to_json();
     match serde_json::to_string(&json) {
+        Ok(s) if secret => Some(Value::Secret(Box::new(Value::String(Cow::Owned(s))))),
         Ok(s) => Some(Value::String(Cow::Owned(s))),
         Err(e) => {
             diags.error(None, format!("failed to encode JSON: {}", e), "");
@@ -275,6 +328,9 @@ pub fn eval_to_json<'src>(value: &Value<'src>, diags: &mut Diagnostics) -> Optio
 pub fn eval_to_base64<'src>(value: &Value<'src>, diags: &mut Diagnostics) -> Option<Value<'src>> {
     if has_unknown(value) {
         return Some(Value::Unknown);
+    }
+    if let Value::Secret(inner) = value {
+        return eval_to_base64(inner, diags).map(secret_of);
     }
     let s = expect_string(value, "fn::toBase64", diags)?;
     let encoded = base64::engine::general_purpose::STANDARD.encode(s.as_bytes());
@@ -295,13 +351,23 @@ pub(crate) fn base64_decode_error_text(e: &base64::DecodeError) -> String {
 }
 
 /// Evaluates `fn::fromBase64` - decodes a base64 string.
+///
+/// A secret input decodes to a secret, and a failure to decode it does not
+/// quote it.
 pub fn eval_from_base64<'src>(value: &Value<'src>, diags: &mut Diagnostics) -> Option<Value<'src>> {
     if has_unknown(value) {
         return Some(Value::Unknown);
     }
+    let (value, secret) = match value {
+        Value::Secret(inner) => (inner.unwrap_secret(), true),
+        plain => (plain, false),
+    };
     let s = expect_string(value, "fn::fromBase64", diags)?;
     match base64::engine::general_purpose::STANDARD.decode(s.as_bytes()) {
         Ok(bytes) => match String::from_utf8(bytes) {
+            Ok(decoded) if secret => {
+                Some(Value::Secret(Box::new(Value::String(Cow::Owned(decoded)))))
+            }
             Ok(decoded) => Some(Value::String(Cow::Owned(decoded))),
             Err(_) => {
                 diags.error(
@@ -315,7 +381,11 @@ pub fn eval_from_base64<'src>(value: &Value<'src>, diags: &mut Diagnostics) -> O
         Err(e) => {
             diags.error(
                 None,
-                format!("fn::fromBase64 unable to decode {}, error: {}", s, e),
+                format!(
+                    "fn::fromBase64 unable to decode {}, error: {}",
+                    if secret { "[secret]" } else { s },
+                    e
+                ),
                 "",
             );
             None
@@ -905,7 +975,7 @@ pub fn eval_property_access<'src>(
 ) -> Option<Value<'src>> {
     let mut current: &Value<'src> = value;
 
-    for accessor in accessors {
+    for (at, accessor) in accessors.iter().enumerate() {
         match accessor {
             PropertyAccessor::Name(name) | PropertyAccessor::StringSubscript(name) => match current
             {
@@ -915,10 +985,10 @@ pub fn eval_property_access<'src>(
                         None => return Some(Value::Null),
                     }
                 }
+                // The rest of the chain is walked inside the secret, and
+                // whatever it reaches is a secret.
                 Value::Secret(inner) => {
-                    let result =
-                        eval_property_access(inner, std::slice::from_ref(accessor), diags)?;
-                    return Some(Value::Secret(Box::new(result)));
+                    return eval_property_access(inner, &accessors[at..], diags).map(secret_of);
                 }
                 Value::Null | Value::Unknown => return Some(current.clone()),
                 _ => {
@@ -953,9 +1023,7 @@ pub fn eval_property_access<'src>(
                         current = &items[i as usize];
                     }
                     Value::Secret(inner) => {
-                        let result =
-                            eval_property_access(inner, std::slice::from_ref(accessor), diags)?;
-                        return Some(Value::Secret(Box::new(result)));
+                        return eval_property_access(inner, &accessors[at..], diags).map(secret_of);
                     }
                     Value::Null | Value::Unknown => return Some(current.clone()),
                     _ => {
