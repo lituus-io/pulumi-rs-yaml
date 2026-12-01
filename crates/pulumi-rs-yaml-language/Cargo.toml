@@ -3,7 +3,7 @@
 
 [package]
 name = "pulumi-rs-yaml-language"
-version = "0.5.46"
+version = "0.5.47"
 edition = "2021"
 description = "Pulumi YAML language host plugin (Rust implementation)"
 license.workspace = true
@@ -33,7 +33,7 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 serde_yaml = { workspace = true }
 tokio-stream = "0.1"
-ctrlc = "3"
+ctrlc = { version = "3", features = ["termination"] }
 base64 = { workspace = true }
 flate2 = { version = "1", default-features = false, features = ["rust_backend"], optional = true }
 

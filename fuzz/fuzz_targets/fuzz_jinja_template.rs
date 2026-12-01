@@ -206,9 +206,15 @@ fn pick<'a>(list: &[&'a str], i: u8) -> &'a str {
     list[i as usize % list.len()]
 }
 
-/// A Jinja string literal for arbitrary text.
+/// A Jinja string literal for arbitrary text. One in four also holds every
+/// closing delimiter: a `}}` inside a string is not the end of its tag, and
+/// the scan that decides which operators to rewrite once took it for one,
+/// leaving whatever followed to the engine's own operators.
 fn quote(s: &str, out: &mut String) {
     out.push('\'');
+    if s.len() % 4 == 3 {
+        out.push_str("}}%}#}{{");
+    }
     for c in s.chars().take(32) {
         match c {
             '\\' => out.push_str("\\\\"),
@@ -270,6 +276,11 @@ fn expr(e: &Expr, depth: usize, out: &mut String) {
             out.push('(');
             expr(e, d, out);
             out.push_str(")[");
+            // Half the stepped slices stand far from their bracket: the
+            // same scan once stopped looking 512 bytes past a `[`.
+            if matches!(c, Some(step) if step & 2 != 0) {
+                out.push_str(&" ".repeat(600));
+            }
             for (i, x) in [a, b, c].iter().enumerate() {
                 if i > 0 {
                     out.push(':');

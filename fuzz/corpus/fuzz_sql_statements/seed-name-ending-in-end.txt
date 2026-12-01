@@ -1,0 +1,3 @@
+BEGIN TRANSACTION;
+DELETE FROM ds.staging WHERE d < CURRENT_DATE();
+INSERT INTO ds.backend SELECT * FROM ds.weekend;

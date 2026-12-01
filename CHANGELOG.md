@@ -6,6 +6,141 @@
 Releases before 0.5.25 are described in their release commits and in the
 GitHub releases; this file starts here.
 
+## 0.5.47
+
+Corrections from a review of the whole tree, and the `url` advisory that
+had the weekly Security run failing. Templates and programs that worked
+keep their output; what changes is listed under each heading.
+
+- url 2.5.9 in both lockfiles (RUSTSEC-2026-0592: `Url::origin()` recursed
+  once per nested `blob:` prefix until the stack overflowed). `url` is here
+  only through starlark's `lsp-types`, and nothing in the tree calls it;
+  the advisory failed `cargo audit` and `cargo deny` all the same.
+  `form_urlencoded` moves to 1.2.3 with it.
+
+### A tag ends where the lexer ends it
+
+Two rewrites keep operators away from the template engine's own
+implementations: a slice with a step, which the engine indexes without
+checking, and `*`, `/`, `//` and `%`, which it computes with its own
+semantics and without a size limit. A scan of the source decides whether a
+template needs them, so that most templates are never parsed twice. The
+scan could be talked out of seeing either:
+
+- it looked for a slice's colons only 512 bytes past a `[`. `{{ ''[`, 513
+  spaces, `::-1] }}` reached the engine unrewritten, which read the first
+  character of the empty string: a panic, and under `panic = "abort"` the
+  end of the language host, or of the Python process holding the wheel;
+- it ended a tag at the first `}}` or `%}`, string literals included.
+  `{{ '}}' ~ (['a'] * 9223372036854775807) }}` hid the multiplication
+  from the rewrite that refuses a list past the range limit, and left it to
+  the engine's own unbounded repeat. The same shape rendered `1 / 0`
+  where every other division by zero is an error.
+
+The scan now ends a tag where the engine's lexer does: a string literal is
+one token with backslash escapes, and a tag closes only with every bracket
+closed. The whole body is searched however long it is, comments are
+skipped, and a template with a `{% raw %}` block is simply parsed. Text
+outside a tag is no longer searched, so a YAML flow list with two colons
+after it no longer costs a parse.
+
+### A secret stays a secret through what is computed from it
+
+- `fn::toJSON` wrote a secret's plain value into a plain string: a secret
+  config value serialised into a policy document or a user-data script
+  reached the engine, and the state file, unencrypted. The text is now a
+  secret when anything that went into it was.
+- A property path through a secret stopped after one step:
+  `${creds.db.users[0].password}` on a secret `creds` answered
+  `secret(creds.db)`. The whole path is walked inside the secret.
+- `fn::join`, `fn::split`, `fn::select`, `fn::toBase64` and
+  `fn::fromBase64` refused a secret argument as "must be a string" or
+  "must be a list". They now compute on its value and answer a secret,
+  wrapped once.
+- A secret that `fn::fromBase64` cannot decode is no longer quoted in the
+  error; it reads `unable to decode [secret]`.
+
+A value that holds no secret is computed exactly as before.
+
+### A default provider serves its own package
+
+A resource with no `provider` option was made to wait for every resource
+marked `defaultProvider: true`, the default providers themselves included.
+With one default provider that only cost ordering; with two (one for `aws`,
+one for `gcp`) each waited for the other and the program was refused with
+`circular dependency`. A resource now waits for the default provider of its
+own package, which is the only one the evaluator ever handed it. The
+exported resource graph draws the same edges, so a `gcp` default provider
+no longer appears as the provider of an `aws` resource.
+
+### `BEGIN` and `END` are words
+
+The statement splitter unwraps one `BEGIN ... END;` around a script, and
+found `END` as the last three letters of the text. A script that opens a
+transaction and ends in a name such as `ds.weekend` or `p.ds.backend` lost
+the name's tail, and lineage recorded a table `ds.week` that is in no
+script. Both keywords must now stand as words: not preceded or followed by
+a letter, a digit, `_`, `$`, `.`, a backtick or `"`. A wrapper is unwrapped
+as before.
+
+### A component is constructed as the engine asks
+
+The component provider ran every `Construct` with what it was started
+with: `dry_run: false`, an empty project and stack, and the monitor address
+from its environment. A preview therefore evaluated a component's body as
+an update. The request's `dry_run`, `project`, `stack` and
+`monitor_endpoint` are now used, falling back to the provider's own only
+for a field the engine leaves empty, and the component is registered under
+the request's `parent`.
+
+### An interrupted `exec` puts the author's files back
+
+`pulumi-language-yaml exec` writes the stripped project over the author's
+files while its command runs. The handler that restores them was installed
+for SIGINT only, though its comment said SIGTERM as well, so a `kill`, a
+container stop or a cancelled CI job left the files without their `{% %}`
+lines and the originals in a temporary directory. SIGTERM and SIGHUP are
+now handled the same way (`ctrlc`'s `termination` feature; no new
+dependency).
+
+### Smaller corrections
+
+- The Jinja filter `to_json` rendered an empty string for a value it could
+  not serialise (a mapping with a list, tuple or `none` key), leaving
+  `key: ''` in a file that then parsed. It is now the error `tojson`
+  already gave. `to_yaml` reports a failure the same way.
+- A whole number too large for an i64 interpolated as
+  `9223372036854775807`: `${x}` with `x: 1e30` now reads
+  `1000000000000000000000000000000`.
+- When the thread pool for a parallel evaluation cannot be built, the
+  levels are evaluated on the calling thread, as with `parallel: 1`. This
+  was a panic, and so an abort.
+- `SECURITY.md` counted twenty-two fuzz targets; there are twenty-nine.
+
+### Tests
+
+- Unit: the tag scan on slices, arithmetic, strings holding each closing
+  delimiter, escaped quotes, open brackets, unterminated tags, comments,
+  raw blocks and multi-byte text; `BEGIN`/`END` as words and the wrapper
+  found as before; two default providers in the sort and in the exported
+  graph; the component provider's settings from a request and from its
+  fallback.
+- Integration: every builtin above on a secret, with the plain cases
+  unchanged; a secret left out of a decode error; two default providers
+  evaluated sequentially and in parallel, each resource with its own
+  package's provider; numbers past an i64; `to_json` on keys it cannot
+  write; `exec` restoring a project on SIGTERM, SIGHUP and SIGINT.
+- Security (+3): a stepped slice 0 to 100,000 bytes from its bracket, a
+  multiplication and a division behind a delimiter in a string, each
+  refused or rendered with Python's answer. The first failed before the fix
+  with `index out of bounds` inside the engine.
+- Fuzz: `fuzz_jinja_template` now writes every closing delimiter into one
+  string literal in four and puts half its stepped slices 600 bytes from
+  their bracket, the two shapes its generator could not reach;
+  `fuzz_builtins` asserts that everything computed from a secret is a
+  secret, wrapped once, and that the JSON of a secret is the JSON of its
+  value. Two seeds added.
+
 ## 0.5.46
 
 The SQL statement splitter and the end of a Jinja render do less work for

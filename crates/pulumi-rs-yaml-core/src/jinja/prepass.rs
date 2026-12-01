@@ -36,36 +36,102 @@ use minijinja::{Error, ErrorKind};
 /// The global the rewrite calls. Not a name a template would use.
 pub(super) const SLICE_FN: &str = "__rsyaml_slice";
 
-/// How far a byte scan looks past a `[` for the colons of a slice.
-const SCAN_WINDOW: usize = 512;
+/// What a template's tags may hold, found without parsing it.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+struct TagScan {
+    /// A `[` with two colons after it: a slice with a step.
+    slices: bool,
+    /// `/`, `%` or `*`: division, modulo, multiplication or a power.
+    math: bool,
+}
 
-/// Whether `source` may hold a slice with a step: a `[` followed, within its
-/// own brackets, by two colons. Allocation-free; false positives only cost a
-/// parse.
-fn may_have_stepped_slice(source: &str) -> bool {
+impl TagScan {
+    const EVERYTHING: Self = Self {
+        slices: true,
+        math: true,
+    };
+}
+
+/// Scans the body of every `{{ }}` and `{% %}` tag for the shapes the
+/// rewrites exist for. Allocation-free; a false positive only costs a parse.
+///
+/// A false negative costs far more: the operator reaches the engine as it
+/// is, and a stepped slice of an empty string or a sequence multiplied by a
+/// huge count is exactly what the rewrite keeps away from it. So a tag ends
+/// here where the engine's lexer ends it, and nowhere sooner: a `}}` inside
+/// a string literal or inside open brackets is not the end of the tag, and
+/// the whole body is searched however long it is. A `{% raw %}` block is
+/// the one place the two could part, so a template that has one is simply
+/// parsed.
+fn scan_tags(source: &str) -> TagScan {
     let bytes = source.as_bytes();
+    let mut scan = TagScan::default();
     let mut i = 0;
-    while let Some(off) = bytes[i..].iter().position(|&b| b == b'[') {
-        let open = i + off;
-        let mut depth = 0usize;
-        let mut colons = 0usize;
-        for &b in bytes[open + 1..].iter().take(SCAN_WINDOW) {
-            match b {
-                b'[' | b'(' | b'{' => depth += 1,
-                b']' | b')' | b'}' if depth > 0 => depth -= 1,
-                b']' => break,
-                b':' if depth == 0 => {
-                    colons += 1;
-                    if colons == 2 {
-                        return true;
-                    }
+    while let Some(off) = bytes[i..].iter().position(|&b| b == b'{') {
+        let at = i + off;
+        match bytes.get(at + 1) {
+            Some(b'#') => match bytes[at + 2..].windows(2).position(|w| w == b"#}") {
+                Some(end) => i = at + 2 + end + 2,
+                // An unterminated comment is a syntax error: nothing renders.
+                None => break,
+            },
+            Some(&kind @ (b'{' | b'%')) => {
+                let close = if kind == b'{' { b'}' } else { b'%' };
+                let end = tag_end(bytes, at + 2, close);
+                let body = &bytes[at + 2..end];
+                if kind == b'%' && is_raw_tag(body) {
+                    return TagScan::EVERYTHING;
                 }
-                _ => {}
+                scan.math |= body.iter().any(|b| matches!(b, b'/' | b'*' | b'%'));
+                scan.slices |= body.iter().position(|&b| b == b'[').is_some_and(|open| {
+                    body[open + 1..].iter().filter(|&&b| b == b':').count() >= 2
+                });
+                if scan == TagScan::EVERYTHING {
+                    return scan;
+                }
+                i = (end + 2).min(bytes.len());
             }
+            _ => i = at + 1,
         }
-        i = open + 1;
     }
-    false
+    scan
+}
+
+/// Where the tag whose body starts at `from` ends: the offset of its closing
+/// delimiter (`close` then `}`), or the end of the text when it has none.
+/// The engine's lexer closes a tag only between tokens and only with every
+/// bracket closed, and a string literal is one token, a backslash escaping
+/// the byte after it.
+fn tag_end(bytes: &[u8], from: usize, close: u8) -> usize {
+    let mut balance = 0isize;
+    let mut i = from;
+    while i < bytes.len() {
+        match bytes[i] {
+            quote @ (b'\'' | b'"') => {
+                i += 1;
+                while i < bytes.len() && bytes[i] != quote {
+                    i += if bytes[i] == b'\\' { 2 } else { 1 };
+                }
+            }
+            b if b == close && balance == 0 && bytes.get(i + 1) == Some(&b'}') => return i,
+            b'(' | b'[' | b'{' => balance += 1,
+            b')' | b']' | b'}' => balance -= 1,
+            _ => {}
+        }
+        i += 1;
+    }
+    bytes.len()
+}
+
+/// Whether a `{% %}` body is the `raw` tag, with or without whitespace
+/// control.
+fn is_raw_tag(body: &[u8]) -> bool {
+    let trim = |b: &u8| b.is_ascii_whitespace() || matches!(b, b'-' | b'+');
+    let Some(start) = body.iter().position(|b| !trim(b)) else {
+        return false;
+    };
+    let end = body.iter().rposition(|b| !trim(b)).map_or(start, |e| e + 1);
+    &body[start..end] == b"raw"
 }
 
 /// Whether `source` may assign a namespace attribute: `set`, a name, a dot.
@@ -140,29 +206,6 @@ impl Want {
             || self.variadic
             || self.cycle
     }
-}
-
-/// `/`, `%` or `*` inside an expression or a statement's tag.
-fn may_divide(source: &str) -> bool {
-    let mut rest = source;
-    while let Some(i) = rest.find('{') {
-        let tail = &rest[i..];
-        let close = if tail.starts_with("{{") {
-            "}}"
-        } else if tail.starts_with("{%") {
-            "%}"
-        } else {
-            rest = &tail[1..];
-            continue;
-        };
-        let body_end = tail[2..].find(close).map_or(tail.len(), |e| e + 2);
-        let body = &tail[2..body_end];
-        if body.contains(['/', '*']) || body.trim_end_matches('-').contains('%') {
-            return true;
-        }
-        rest = &tail[body_end.min(tail.len())..];
-    }
-    false
 }
 
 /// One rewrite: the text `whole` becomes `func(part, part, ...)`, a missing
@@ -778,11 +821,12 @@ pub(super) fn prepare_mapped<'s>(
     if !super::has_jinja_syntax(source) {
         return Ok(Cow::Borrowed(source));
     }
+    let tags = scan_tags(source);
     let want = Want {
-        slices: may_have_stepped_slice(source),
+        slices: tags.slices,
         containers: may_mutate(source),
         arith: may_use_dates(source),
-        math: may_divide(source),
+        math: tags.math,
         loops: source.contains("loop."),
         isolated: source.contains("without context"),
         variadic: source.contains("varargs") || source.contains("kwargs"),
@@ -1210,12 +1254,60 @@ mod tests {
 
     #[test]
     fn the_scan_finds_stepped_slices_only() {
-        assert!(may_have_stepped_slice("{{ x[::-1] }}"));
-        assert!(may_have_stepped_slice("{{ x[1:2:n] }}"));
-        assert!(may_have_stepped_slice("{{ x[a[0]:b:c] }}"));
-        assert!(!may_have_stepped_slice("{{ x[1:2] }}"));
-        assert!(!may_have_stepped_slice("{{ x[0] }} {{ d['a:b'] }}"));
-        assert!(!may_have_stepped_slice("plain: yaml\nlist: [a, b]\n"));
+        let slices = |s| scan_tags(s).slices;
+        assert!(slices("{{ x[::-1] }}"));
+        assert!(slices("{{ x[1:2:n] }}"));
+        assert!(slices("{{ x[a[0]:b:c] }}"));
+        assert!(slices("{% set y = x[::-1] %}"));
+        assert!(!slices("{{ x[1:2] }}"));
+        assert!(!slices("{{ x[0] }} {{ d['a:b'] }}"));
+        assert!(!slices("plain: yaml\nlist: [a, b]\n"));
+        // Text outside a tag is not an expression, whatever it looks like.
+        assert!(!slices("a: [b::c]\nd: {{ e }}\n"));
+        assert!(!slices("{# x[::-1] #}{{ e }}"));
+    }
+
+    #[test]
+    fn the_scan_finds_arithmetic_only_in_tags() {
+        let math = |s| scan_tags(s).math;
+        assert!(math("{{ a / b }}"));
+        assert!(math("{{ a * b }}"));
+        assert!(math("{{ a % b }}"));
+        assert!(math("{% if a // b %}{% endif %}"));
+        assert!(!math("{{ a + b }}"));
+        assert!(!math("{% if a %}{% endif %}"));
+        assert!(!math("{%- if a -%}{%- endif -%}"));
+        assert!(!math("type: gcp:storage/bucket:Bucket\nname: {{ a }}\n"));
+        assert!(!math("{# a / b #}{{ a }}"));
+    }
+
+    /// The scan once stopped looking 512 bytes past a `[`, and ended a tag
+    /// at the first `}}` even inside a string literal. Either let a slice or
+    /// a multiplication through to the engine unrewritten.
+    #[test]
+    fn the_scan_ends_a_tag_where_the_lexer_does() {
+        let far = format!("{{{{ ''[{}::-1] }}}}", " ".repeat(4096));
+        assert!(scan_tags(&far).slices);
+        assert!(scan_tags("{{ '}}' ~ x[::-1] }}").slices);
+        assert!(scan_tags("{{ x[d[']']::-1] }}").slices);
+        assert!(scan_tags("{{ '}}' ~ ([] * 9) }}").math);
+        assert!(scan_tags("{{ \"}}\" ~ (1 / 0) }}").math);
+        assert!(scan_tags("{{ 'a\\'}}' ~ (1 / 0) }}").math);
+        assert!(scan_tags("{% set a = '%}' ~ (1 / 0) %}").math);
+        // Open brackets hold a tag open across what looks like its end.
+        assert!(scan_tags("{{ {'a': {'b': 1}} * 2 }}").math);
+        // A tag that never closes is searched to the end of the text.
+        assert!(scan_tags("{{ 'never closed ~ 1 / 0").math);
+        assert!(scan_tags("{{ a / b").math);
+        // A raw block is parsed rather than second-guessed.
+        assert_eq!(
+            scan_tags("{% raw %}{{ ' }}{% endraw %}"),
+            TagScan::EVERYTHING
+        );
+        assert_eq!(scan_tags("{%- raw -%}x{%- endraw -%}"), TagScan::EVERYTHING);
+        // Multi-byte text on either side of a tag is walked by byte.
+        assert!(scan_tags("é{{ 'é}}' ~ (1 / 0) }}é").math);
+        assert_eq!(scan_tags("é{{ 'é' }}é{"), TagScan::default());
     }
 
     #[test]

@@ -168,11 +168,19 @@ fn topological_sort_inner<'a>(
 
     // Resources marked `defaultProvider`, found once rather than rescanned for
     // every resource (an O(R^2) walk on a wide program).
-    let default_providers: Vec<&str> = template
+    // Each is paired with the package it is the default provider OF: the
+    // evaluator hands a default provider only to resources of its package,
+    // so only those wait for it.
+    let default_providers: Vec<(&str, &str)> = template
         .resources
         .iter()
         .filter(|e| e.resource.default_provider == Some(true))
-        .map(|e| e.logical_name.as_ref())
+        .filter_map(|e| {
+            Some((
+                default_provider_package(&e.resource.type_)?,
+                e.logical_name.as_ref(),
+            ))
+        })
         .collect();
 
     // Resources depend on whatever their properties, options, etc. reference
@@ -180,11 +188,14 @@ fn topological_sort_inner<'a>(
         let mut node_deps = HashSet::new();
         walk_resource(&entry.resource, &dep_collector, &mut node_deps);
 
-        // Default provider dependencies: resources without an explicit provider
-        // depend on any resource marked as defaultProvider
-        if entry.resource.options.provider.is_none() {
-            for &provider in &default_providers {
-                if provider != entry.logical_name.as_ref() {
+        // Default provider dependencies: a resource without an explicit
+        // provider depends on the default provider of its own package. Not on
+        // every default provider: two of them (one per package) would each
+        // wait for the other, a cycle that is not in the program.
+        if entry.resource.options.provider.is_none() && !default_providers.is_empty() {
+            let package = package_of(&entry.resource.type_);
+            for &(provider_package, provider) in &default_providers {
+                if provider_package == package {
                     node_deps.insert(provider);
                 }
             }
@@ -510,6 +521,18 @@ pub fn collect_expr_deps<'a>(
     walk_expr(expr, &DepCollector { known_names }, deps);
 }
 
+/// The package a resource type token belongs to: the text before its first
+/// colon.
+pub(crate) fn package_of(type_token: &str) -> &str {
+    type_token.split(':').next().unwrap_or(type_token)
+}
+
+/// The package a provider resource (`pulumi:providers:<package>`) provides
+/// for, when marked `defaultProvider`; `None` for any other type.
+pub(crate) fn default_provider_package(type_token: &str) -> Option<&str> {
+    type_token.strip_prefix("pulumi:providers:")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -646,6 +669,46 @@ resources:
         let config_pos = order.iter().position(|x| x == "myConfig").unwrap();
         let a_pos = order.iter().position(|x| x == "a").unwrap();
         assert!(config_pos < a_pos);
+    }
+
+    #[test]
+    fn two_default_providers_are_not_a_cycle() {
+        let source = r#"
+name: test
+runtime: yaml
+resources:
+  bucket:
+    type: aws:s3:Bucket
+  gcpBucket:
+    type: gcp:storage/bucket:Bucket
+  awsProvider:
+    type: pulumi:providers:aws
+    defaultProvider: true
+  gcpProvider:
+    type: pulumi:providers:gcp
+    defaultProvider: true
+  unrelated:
+    type: random:index:RandomPet
+"#;
+        let (template, _) = parse_template(source, None);
+        let (result, diags) = topological_sort_with_deps(&template, None);
+        assert!(!diags.has_errors(), "errors: {}", diags);
+        let pos = |name: &str| result.order.iter().position(|x| x == name).unwrap();
+        assert!(pos("awsProvider") < pos("bucket"));
+        assert!(pos("gcpProvider") < pos("gcpBucket"));
+
+        // Each resource waits for the default provider of its own package,
+        // and for no other.
+        let deps = |name: &str| {
+            let mut d: Vec<&str> = result.deps[name].iter().map(String::as_str).collect();
+            d.sort_unstable();
+            d
+        };
+        assert_eq!(deps("bucket"), ["awsProvider"]);
+        assert_eq!(deps("gcpBucket"), ["gcpProvider"]);
+        assert!(deps("awsProvider").is_empty());
+        assert!(deps("gcpProvider").is_empty());
+        assert!(deps("unrelated").is_empty());
     }
 
     #[test]

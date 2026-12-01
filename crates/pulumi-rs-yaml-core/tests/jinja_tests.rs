@@ -228,6 +228,39 @@ fn test_yaml_validation_suggestion() {
 // Filter tests
 // ============================================================================
 
+/// `to_json` once rendered an empty string for a value it could not
+/// serialise: `data: ''`, a broken template that parsed. Like `tojson`, it
+/// now says so.
+#[test]
+fn test_jinja_to_json_refuses_what_it_cannot_serialise() {
+    let config = HashMap::new();
+    let ctx = make_context(&config);
+    let preprocessor = JinjaPreprocessor::new(&ctx);
+    for filter in ["to_json", "tojson"] {
+        for probe in ["{(1, 2): 3}", "{[1]: 2}", "{none: 1}"] {
+            let source = format!("data: '{{{{ {probe} | {filter} }}}}'\n");
+            let err = preprocessor
+                .preprocess(&source, "Pulumi.yaml")
+                .expect_err(&source);
+            assert!(
+                err.message
+                    .contains("could not serialise value: key must be a string"),
+                "{source}: {}",
+                err.message
+            );
+        }
+        // What serialises is written as before.
+        let source = format!("data: '{{{{ {{1.5: [1, 'a']}} | {filter} }}}}'\n");
+        let out = preprocessor.preprocess(&source, "Pulumi.yaml").unwrap();
+        assert_eq!(out, "data: '{\"1.5\":[1,\"a\"]}'");
+    }
+    // YAML has a spelling for every key, so `to_yaml` still serves them.
+    let out = preprocessor
+        .preprocess("data: '{{ {none: 1} | to_yaml }}'\n", "Pulumi.yaml")
+        .unwrap();
+    assert_eq!(out, "data: 'null: 1\n'");
+}
+
 #[test]
 fn test_jinja_filter_to_json() {
     let source = "data: '{{ pulumi_project | to_json }}'\n";

@@ -1395,6 +1395,35 @@ outputs:
     );
 }
 
+/// A whole number past what an i64 holds was written through one, and the
+/// cast saturates: `1e30` interpolated as 9223372036854775807.
+#[test]
+fn test_interpolation_with_numbers_an_i64_cannot_hold() {
+    let source = r#"
+name: test
+runtime: yaml
+variables:
+  big: 1e30
+  negative: -1e30
+  edge: 9007199254740992
+  whole: 8080.0
+  fraction: 1.5
+  minus: -42
+outputs:
+  result: "${big} ${negative} ${edge} ${whole} ${fraction} ${minus}"
+"#;
+    let (eval, has_errors) = eval_with_mock(source, MockCallback::new());
+    assert!(!has_errors, "errors: {}", eval.diags_display());
+    let result = eval.get_output("result");
+    assert_eq!(
+        result.as_ref().and_then(|v| v.as_str()),
+        Some(
+            "1000000000000000000000000000000 -1000000000000000000000000000000 \
+             9007199254740992 8080 1.5 -42"
+        )
+    );
+}
+
 #[test]
 fn test_interpolation_with_number() {
     let source = r#"
@@ -3727,6 +3756,175 @@ resources:
         bucket_reg.options.provider_ref.is_some(),
         "bucket should have auto-assigned provider ref"
     );
+}
+
+/// Two default providers, one per package. Each resource once waited for
+/// every default provider, the providers included, so the two waited for
+/// each other and the program was refused as a cycle.
+#[test]
+fn test_two_default_providers_each_serve_their_own_package() {
+    let source = r#"
+runtime: yaml
+resources:
+  awsBucket:
+    type: aws:s3:Bucket
+  gcpBucket:
+    type: gcp:storage:Bucket
+  pet:
+    type: random:index:RandomPet
+  awsProvider:
+    type: pulumi:providers:aws
+    defaultProvider: true
+  gcpProvider:
+    type: pulumi:providers:gcp
+    defaultProvider: true
+"#;
+    for parallel in [1, 4] {
+        let template: &'static _ = Box::leak(Box::new(parse_template(source, None).0));
+        let mut eval = Evaluator::with_callback(
+            "test".to_string(),
+            "dev".to_string(),
+            "/tmp".to_string(),
+            false,
+            MockCallback::new(),
+        );
+        eval.parallel = parallel;
+        eval.evaluate_template(template, &HashMap::new(), &[]);
+        assert!(!eval.has_errors(), "errors: {}", eval.diags_display());
+
+        let regs = eval.callback().registrations();
+        assert_eq!(regs.len(), 5);
+        let provider_of = |type_prefix: &str| {
+            regs.iter()
+                .find(|r| r.type_token.starts_with(type_prefix))
+                .unwrap_or_else(|| panic!("{type_prefix} registered"))
+                .options
+                .provider_ref
+                .clone()
+        };
+        let aws = provider_of("aws:").expect("the aws bucket takes the aws default");
+        let gcp = provider_of("gcp:").expect("the gcp bucket takes the gcp default");
+        assert!(aws.contains("pulumi:providers:aws"), "{aws}");
+        assert!(gcp.contains("pulumi:providers:gcp"), "{gcp}");
+        assert_eq!(provider_of("random:"), None);
+        assert_eq!(provider_of("pulumi:providers:aws"), None);
+        assert_eq!(provider_of("pulumi:providers:gcp"), None);
+    }
+}
+
+// ============================================================
+// A secret stays a secret through what is computed from it
+// ============================================================
+
+/// Each of these once gave the engine a plain value made from a secret, or
+/// refused the secret as "not a string".
+#[test]
+fn test_values_computed_from_a_secret_are_secret() {
+    let source = r#"
+runtime: yaml
+variables:
+  password:
+    fn::secret: hunter2
+  nested:
+    fn::secret:
+      db:
+        users: [{name: root, password: hunter2}]
+  plain:
+    db: {name: main}
+outputs:
+  json:
+    fn::toJSON:
+      user: admin
+      password: ${password}
+  jsonOfSecret:
+    fn::toJSON: ${nested}
+  deep: ${nested.db.users[0].password}
+  deepName: ${nested["db"].users[0].name}
+  base64:
+    fn::toBase64: ${password}
+  roundTrip:
+    fn::fromBase64:
+      fn::toBase64: ${password}
+  joined:
+    fn::join: ["-", [user, "${password}"]]
+  split:
+    fn::split: ["t", "${password}"]
+  selected:
+    fn::select: [0, "${nested.db.users}"]
+  plainJson:
+    fn::toJSON: ${plain}
+  plainJoined:
+    fn::join: ["-", [a, b]]
+  plainDeep: ${plain.db.name}
+"#;
+    let (eval, has_errors) = eval_with_mock(source, MockCallback::new());
+    assert!(!has_errors, "errors: {}", eval.diags_display());
+
+    let secret_str = |name: &str| -> String {
+        match eval.get_output(name) {
+            Some(Value::Secret(inner)) => match inner.as_ref() {
+                Value::String(s) => s.to_string(),
+                other => panic!("{name}: a secret {other:?}, expected a secret string"),
+            },
+            other => panic!("{name}: {other:?} is not a secret"),
+        }
+    };
+    assert_eq!(
+        secret_str("json"),
+        r#"{"password":"hunter2","user":"admin"}"#
+    );
+    assert_eq!(
+        secret_str("jsonOfSecret"),
+        r#"{"db":{"users":[{"name":"root","password":"hunter2"}]}}"#
+    );
+    // The whole chain is walked inside the secret: this was `secret(db)`.
+    assert_eq!(secret_str("deep"), "hunter2");
+    assert_eq!(secret_str("deepName"), "root");
+    assert_eq!(secret_str("base64"), "aHVudGVyMg==");
+    assert_eq!(secret_str("roundTrip"), "hunter2");
+    assert_eq!(secret_str("joined"), "user-hunter2");
+    for name in ["split", "selected"] {
+        let value = eval.get_output(name).unwrap();
+        assert!(value.is_secret(), "{name}: {value:?}");
+        // One wrapper, not a secret inside a secret.
+        assert!(!matches!(&value, Value::Secret(inner) if inner.is_secret()));
+    }
+
+    // Nothing that held no secret became one.
+    for (name, want) in [
+        ("plainJson", r#"{"db":{"name":"main"}}"#),
+        ("plainJoined", "a-b"),
+        ("plainDeep", "main"),
+    ] {
+        let value = eval.get_output(name);
+        assert_eq!(
+            value.as_ref().and_then(|v| v.as_str()),
+            Some(want),
+            "{name}"
+        );
+    }
+}
+
+/// A secret that will not decode is not quoted in the error.
+#[test]
+fn test_a_secret_is_not_quoted_by_a_decode_error() {
+    let source = r#"
+runtime: yaml
+variables:
+  password:
+    fn::secret: "hunter2!"
+outputs:
+  decoded:
+    fn::fromBase64: ${password}
+"#;
+    let (eval, has_errors) = eval_with_mock(source, MockCallback::new());
+    assert!(has_errors);
+    let shown = eval.diags_display();
+    assert!(
+        shown.contains("fn::fromBase64 unable to decode [secret]"),
+        "{shown}"
+    );
+    assert!(!shown.contains("hunter2"), "{shown}");
 }
 
 // ============================================================
